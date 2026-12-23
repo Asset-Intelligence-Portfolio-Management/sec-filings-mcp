@@ -88,9 +88,10 @@ Filings you have read are kept in the tool's `cache` folder, at 1 to 10 MB each,
 
 `server.py` starts the server that comes with [EdgarTools](https://github.com/dgunning/edgartools), an open-source library by Dwight Gunning released under the MIT licence, and adds three things: the contact check, a local cache, and `edgar_reported_figures`. It runs on your computer and talks to the SEC directly.
 
-The EdgarTools version is fixed in `uv.lock`, because `server.py` depends on how that version works inside. After changing it, run the checks. They compare what the tools return with real filings, without using the internet:
+The EdgarTools version is fixed in `uv.lock`, because `server.py` depends on how that version works inside. After changing it, run the checks. The first two compare what the tools return with real filings, with the internet blocked during the comparison. The third asks the SEC one live question:
 
 ```
 uv run --frozen python test/get_samples.py
 uv run --frozen python test/check_offline.py
+uv run --frozen python test/check_live.py
 ```
