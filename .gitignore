@@ -1,0 +1,6 @@
+.venv/
+cache/
+samples/
+contact.txt
+__pycache__/
+*.pyc
