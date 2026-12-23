@@ -59,7 +59,7 @@ These steps are for Claude Code, on the user's own computer. Say what each step 
      uv run --frozen --directory "<home>/sec-filings-mcp" python test/check_live.py
      ```
 
-   - `claude mcp get sec-filings` should then say it is connected. If it does not, run that same check again, because the first start is the slowest.
+   - `claude mcp get sec-filings` should then say it is connected. If it does not, run `claude mcp get sec-filings` again, because the first start is the slowest.
 
 9. **Finish.** Tell the user to start a new Claude Code session, because this one cannot see the new tools, and to ask: *What revenue did Nvidia report for its latest quarter? Give me the filing, its date and where the figure is.*
 
