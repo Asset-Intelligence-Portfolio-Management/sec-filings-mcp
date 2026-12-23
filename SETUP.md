@@ -10,11 +10,11 @@ These steps are for Claude Code, on the user's own computer. Say what each step 
 
 3. **Check for git and uv** with `git --version` and `uv --version`. uv installs Python and the libraries. If one is missing, ask before installing it:
    - Windows: `winget install --id astral-sh.uv -e` and `winget install --id Git.Git -e`
-   - macOS: `brew install uv git`
+   - macOS: `brew install uv git`. Without Homebrew, use the installers at https://docs.astral.sh/uv/ and https://git-scm.com
 
-   Newly installed software may only be found in a new terminal.
+   If newly installed software is not found, ask the user to restart Claude Code and carry on from this step.
 
-4. **Download the tool** straight into `<home>`. Do not put it in a folder that syncs, such as OneDrive, which on Windows often includes Desktop and Documents. If the folder already exists, run `git pull` in it instead.
+4. **Download the tool** straight into `<home>`. Do not put it in a folder that syncs, such as OneDrive, which on Windows often includes Desktop and Documents. If the folder already exists, run `git pull` in it instead and carry on with the next step.
 
    ```
    git clone https://github.com/Asset-Intelligence-Portfolio-Management/sec-filings-mcp.git "<home>/sec-filings-mcp"
