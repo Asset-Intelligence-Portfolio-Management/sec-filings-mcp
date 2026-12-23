@@ -29,7 +29,7 @@ It is free, needs no account or key, and only reads.
 3. Claude asks which name and email address to use, then installs everything. Approve the steps as it asks.
 4. Start a new Claude Code session and try one of the questions above.
 
-The first set-up downloads the tool and its parts, which take up 300 MB.
+The first set-up downloads the tool and its parts, which take up 330 MB.
 
 ### Why it needs a name and email
 
