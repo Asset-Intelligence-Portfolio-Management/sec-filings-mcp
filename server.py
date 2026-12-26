@@ -1,6 +1,6 @@
 """SEC filings for Claude Code, and any other assistant that uses MCP.
 
-Runs the MCP server that ships inside EdgarTools (13 read-only tools) and adds four things:
+Runs the MCP server that ships inside EdgarTools (13 read-only tools) and adds five things:
 
 1. The SEC contact is read from contact.txt beside this file on every call. While it is
    missing, every tool says so at once and nothing is sent to the SEC. EdgarTools' own
@@ -11,6 +11,8 @@ Runs the MCP server that ships inside EdgarTools (13 read-only tools) and adds f
    filing date, place in the filing, XBRL tag, period and a link to the figure.
    EdgarTools' own financial tables and trends carry none of that.
 4. A company's filing list is read only as far as the tool needs.
+5. A fund's 13F is its report for the latest quarter, and the answer names the quarter, the filing and any
+   correction. EdgarTools takes the newest filing, which can be a correction to an earlier quarter.
 """
 from __future__ import annotations
 
@@ -66,6 +68,7 @@ def read_contact() -> Optional[str]:
 
 _call_tool = base.call_tool_handler
 running: ContextVar[tuple[str, dict[str, Any]]] = ContextVar("running")
+chosen_13f: ContextVar[list[dict[str, Any]]] = ContextVar("chosen_13f")
 
 
 async def call_with_contact(name: str, arguments: dict[str, Any]) -> base.ToolResponse:
@@ -76,7 +79,14 @@ async def call_with_contact(name: str, arguments: dict[str, Any]) -> base.ToolRe
         from edgar import set_identity
         set_identity(contact)
     running.set((name, arguments))
-    return await _call_tool(name, arguments)
+    chosen: list[dict[str, Any]] = []
+    chosen_13f.set(chosen)
+    reply = await _call_tool(name, arguments)
+    if chosen and reply.success and isinstance(reply.data, dict):
+        reply.data["report_used"] = chosen[0]
+        if len(chosen) > 1:
+            reply.data["compared_with"] = chosen[1]
+    return reply
 
 
 def rows_shown(query: dict[str, Any]) -> Optional[int]:
@@ -84,13 +94,87 @@ def rows_shown(query: dict[str, Any]) -> Optional[int]:
     name, arguments = running.get(("", {}))
     if name in ("edgar_reported_figures", "edgar_read", "edgar_filing", "edgar_notes"):
         return 1
-    if name == "edgar_ownership" and "filing_date" not in query:
-        return 1  # the latest 13F
     if name in ("edgar_ownership", "edgar_search"):
         return arguments.get("limit") or 20
     if name == "edgar_company" and not query:
         return 10  # its Form 4 query, by contrast, counts every one
     return None
+
+
+def quarters_13f(filings) -> list[tuple[str, list[int], list[int]]]:
+    """The quarters a list of 13Fs covers, latest first: (last day, its reports, its corrections), each newest first."""
+    quarters: dict[str, tuple[list[int], list[int]]] = {}
+    columns = (filings.data[c].to_pylist() for c in ("form", "reportDate", "filing_date"))
+    for i, (form, quarter, filed) in enumerate(zip(*columns)):
+        if quarter and quarter <= str(filed):  # a quarter that ends after the filing is a slip in the filing
+            quarters.setdefault(quarter, ([], []))[form.endswith("/A")].append(i)
+    return [(quarter, *quarters[quarter]) for quarter in sorted(quarters, reverse=True)]
+
+
+def report_for_quarter(filings, quarter: str, reports: list[int], corrections: list[int]):
+    """The filing that holds a fund's portfolio for one quarter, and what the answer must say about it.
+
+    A correction marked RESTATEMENT is the whole portfolio again and replaces the report. One marked NEW HOLDINGS
+    lists only what was left out before, so it is named and never shown as the portfolio.
+    """
+    used, notes = None, []
+    for i in corrections:
+        filing = filings[i]
+        kind = filing.obj().amendment_type
+        if kind == "RESTATEMENT":
+            used = filing
+            notes.append("This is a full correction, which replaces the quarter's earlier report.")
+            break
+        what = ("lists further holdings that are NOT included here" if kind == "NEW HOLDINGS"
+                else "does not say whether it replaces the report or adds to it, and is NOT used here")
+        notes.append(f"A correction filed {filing.filing_date} ({filing.accession_number}) {what}.")
+    if used is None and reports:
+        used = filings[reports[0]]
+        if len(reports) > 1:
+            others = ", ".join(filings[i].accession_number for i in reports[1:6])
+            notes.append(f"The newest of {len(reports)} reports filed for this quarter. Others: {others}.")
+    if used is None:
+        return None, None
+    about = {"quarter_ended": quarter, "form": used.form, "filed": str(used.filing_date),
+             "accession_number": used.accession_number}
+    return used, {**about, "notes": notes} if notes else about
+
+
+def latest_13f(company, whole_list, query: dict[str, Any], compare: bool):
+    """A fund's 13F for the latest quarter, as a list of one. With `compare`, it is set against the quarter before."""
+    needed = 2 if compare else 1
+    filings = None if company._predecessor_chain else whole_list(**query, trigger_full_load=False)
+    quarters = quarters_13f(filings) if filings is not None else []
+    # A quarter's report comes before its corrections and after any report for an earlier quarter. So once the
+    # reports for these quarters are on the first page, nothing about them is further back.
+    if len(quarters) < needed or not all(reports for _, reports, _ in quarters[:needed]):
+        filings = whole_list(**query)
+        quarters = quarters_13f(filings) if filings is not None else []
+    found = []
+    for quarter in quarters:
+        filing, about = report_for_quarter(filings, *quarter)
+        if filing is not None:
+            found.append((filing, about))
+        elif not found:
+            raise ValueError(f"For the latest quarter, to {quarter[0]}, this fund has filed only corrections that are "
+                             "not a whole portfolio. Use edgar_search with form='13F-HR' to list them, and "
+                             "edgar_read with an accession_number to read one.")
+        if len(found) == needed:
+            break
+    if not found:
+        if filings:
+            raise ValueError("This fund's 13F filings do not say which quarter they cover. Use edgar_search with "
+                             "form='13F-HR' to list them, and edgar_read with an accession_number to read one.")
+        return filings
+    chosen_13f.get().extend(about for _, about in found)
+    latest = found[0][0]
+    if compare:
+        report = latest.obj()
+        # EdgarTools looks for the quarter before among reports of the same form, so a correction got the wrong one.
+        report._previous_holding_report_cache = found[1][0].obj() if len(found) > 1 else None
+        report._previous_holding_report_cached = True
+        latest.obj = lambda: report
+    return [latest]
 
 
 _resolve_company = base.resolve_company
@@ -108,6 +192,9 @@ def resolve_company(identifier: str):
     whole_list = company.get_filings
 
     def get_filings(**query):
+        name, arguments = running.get(("", {}))
+        if name in ("edgar_ownership", "edgar_read", "edgar_filing") and str(query.get("form")).upper() == "13F-HR":
+            return latest_13f(company, whole_list, query, arguments.get("analysis_type") == "portfolio_diff")
         rows = rows_shown(query)
         # A company that succeeded another has two lists, merged by date, so its first page is not simply the top.
         if isinstance(rows, int) and rows > 0 and "trigger_full_load" not in query and not company._predecessor_chain:
@@ -289,6 +376,10 @@ for _name in ("edgar_company", "edgar_trends", "edgar_compare"):
     base.TOOLS[_name]["description"] += (
         "\n\nFigures here are standardised, may be derived and carry no filing reference. "
         "To quote a figure as reported, use edgar_reported_figures.")
+
+base.TOOLS["edgar_ownership"]["description"] += (
+    "\n\nFor a fund, report_used names the quarter and filing behind the answer. Give the quarter with any holding, "
+    "and pass on its notes: they say when a correction replaces the report or lists holdings not included.")
 
 # EdgarTools writes instructions for the assistant but does not pass them on over stdio.
 upstream.InitializationOptions = functools.partial(
