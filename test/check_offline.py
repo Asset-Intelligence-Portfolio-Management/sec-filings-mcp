@@ -186,13 +186,17 @@ def test_only_what_is_used():
     EntityFiling.obj, EntityFiling.xbrl = lambda self: form4, lambda self: None  # the list is on test, not the filings
     asked = []
 
+    def quarter_before(day):
+        return max(end for year in (int(day[:4]) - 1, int(day[:4])) for end in
+                   (f"{year}-{last}" for last in ("03-31", "06-30", "09-30", "12-31")) if end < day)
+
     def page(first_day, count, forms):
         """One filing a day going back in time, numbered by the day. `forms` go in turn, by the day's last digit."""
         days = [(date.today() - timedelta(days=first_day + i)).isoformat() for i in range(count)]
         blank = dict.fromkeys(("act", "fileNumber", "items", "size", "isXBRL", "isInlineXBRL", "primaryDocument",
                                "primaryDocDescription"), [""] * count)
         return {"accessionNumber": [f"0000000001-26-{first_day + i:06}" for i in range(count)], "filingDate": days,
-                "reportDate": days, "acceptanceDateTime": [d + "T12:00:00.000Z" for d in days],
+                "reportDate": [quarter_before(d) for d in days], "acceptanceDateTime": [d + "T12:00:00.000Z" for d in days],
                 "form": [forms.get(i % 10, "8-K") for i in range(count)], **blank}
 
     def answer(url):
@@ -319,12 +323,13 @@ def test_latest_13f():
         held, used, reply = portfolio(berkshire)
         check("13F: a late correction to an earlier quarter does not displace the latest quarter",
               held == june[5] and used["quarter_ended"] == JUNE and used["accession_number"].endswith(june[0])
-              and reply["data"]["accession_number"].endswith(june[0]) and "notes" not in used, str(used))
+              and reply["data"]["accession_number"].endswith(june[0]) and not used["notes"], str(used["notes"]))
         got, status = changes(berkshire)
         check("13F: the change is June against March, and the extra March holdings are named",
               (got["current_period"], got["previous_period"]) == (JUNE, MARCH)
               and status == {"APPLE": "DECREASED", "VISA": "UNCHANGED", "NUCOR": "NEW"}
-              and added[0] in got["compared_with"]["notes"][0] and "NOT included" in got["compared_with"]["notes"][0])
+              and added[0] in got["compared_with"]["notes"][0] and "NOT included" in got["compared_with"]["notes"][0]
+              and "NEW may have been held before" in got["caution"] and list(got)[0] == "report_used")
 
         whole = ("25-009001", "13F-HR/A", JUNE, "2025-09-01", "RESTATEMENT", {"APPLE": 290, "VISA": 80})
         held, used, _ = portfolio([whole, june, march])
@@ -344,17 +349,39 @@ def test_latest_13f():
         _, _, reply = portfolio([more, march])
         check("13F: only extra holdings for the latest quarter: no portfolio is given",
               not reply["success"] and JUNE in reply["error"], reply["error"][:60])
-        slip = ("25-009003", "13F-HR", "2052-06-30", "2025-09-03", None, {"WRONG": 1})
-        check("13F: a quarter that ends after its filing is passed over", portfolio([slip, june])[0] == june[5])
+        for wrong in ("2052-06-30", "2025-02-09", ""):
+            slip = ("25-009003", "13F-HR", wrong, "2025-09-03", None, {"WRONG": 1})
+            held, used, _ = portfolio([slip, june])
+            check(f"13F: a filing that gives {wrong or 'no date'} as its quarter is named and not used",
+                  held == june[5] and slip[0] in used["notes"][0] and "check it" in used["notes"][0])
 
+        december = ("25-001701", "13F-HR", "2024-12-31", "2025-02-14", None, {"APPLE": 240})
+        said = []
+        for missing in ([june, december], [june, added, december], [june]):
+            reply = ask("edgar_ownership", missing, analysis_type="portfolio_diff")
+            said.append(not reply["success"] and MARCH in reply["error"])
+        check("13F: no whole report for the quarter before: no comparison is given", all(said), reply["error"][:75])
+        got, _ = changes([june, march, december])
+        check("13F: a comparison with both corrections absent carries no caution", "caution" not in got)
+
+        old = ("25-000001", "8-K", "", "2025-06-01", None, {})
         held, _, _ = portfolio([added], [june, march])
         check("13F: the report is looked for further back when the first page has only a correction",
               held == june[5] and any("older" in url for url in asked))
-        held, _, _ = portfolio([june], [march])
+        held, _, _ = portfolio([june, old], [march])
         first = held == june[5] and not any("older" in url for url in asked)
-        got, _ = changes([june], [march])
-        check("13F: one page is enough for the portfolio, and the comparison reads on for the quarter before",
+        got, _ = changes([june, old], [march])
+        check("13F: a first page that goes back past the quarter is enough, and the comparison reads on",
               first and got["previous_period"] == MARCH and any("older" in url for url in asked))
+        # Berkshire filed its report for 1998 a day after the one for 1999. Here the two are on different pages.
+        late = ("00-000118", "13F-HR", "1998-12-31", "2000-02-15", None, {"LATE": 1})
+        right = ("00-000102", "13F-HR", "1999-12-31", "2000-02-14", None, {"RIGHT": 1})
+        used = [portfolio([late], [right])[1], *(ask(name, [late], [right], form="13F-HR")["data"]["report_used"]
+                                                for name in ("edgar_read", "edgar_filing"))]
+        check("13F: a late report for an old quarter does not hide the latest one on the next page",
+              all(u["accession_number"].endswith(right[0]) for u in used))
+        held, used, _ = portfolio([june], [whole])
+        check("13F: a full correction on the next page is still found", held == whole[5] and used["form"] == "13F-HR/A")
 
         reply = ask("edgar_read", berkshire, form="13F-HR", sections=["holdings"])
         listed = ask("edgar_filing", berkshire, form="13F-HR")

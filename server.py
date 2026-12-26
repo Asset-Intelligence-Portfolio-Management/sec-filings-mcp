@@ -83,9 +83,14 @@ async def call_with_contact(name: str, arguments: dict[str, Any]) -> base.ToolRe
     chosen_13f.set(chosen)
     reply = await _call_tool(name, arguments)
     if chosen and reply.success and isinstance(reply.data, dict):
-        reply.data["report_used"] = chosen[0]
-        if len(chosen) > 1:
-            reply.data["compared_with"] = chosen[1]
+        account = dict(zip(("report_used", "compared_with"), chosen))
+        if len(chosen) > 1 and any(about["corrections_left_out"] for about in chosen):
+            account["caution"] = ("The changes are between the two reports named here. Holdings the fund disclosed "
+                                  "separately are left out, so a position shown as NEW may have been held before, and "
+                                  "one shown as CLOSED may still be held.")
+        reply.data = {**account, **reply.data}  # first, so that a long list does not hide it
+        reply.next_steps = [step.replace("full current holdings", "the latest quarter's largest holdings")
+                            for step in reply.next_steps]
     return reply
 
 
@@ -101,14 +106,21 @@ def rows_shown(query: dict[str, Any]) -> Optional[int]:
     return None
 
 
-def quarters_13f(filings) -> list[tuple[str, list[int], list[int]]]:
-    """The quarters a list of 13Fs covers, latest first: (last day, its reports, its corrections), each newest first."""
+QUARTER_BEFORE = {"03-31": "12-31", "06-30": "03-31", "09-30": "06-30", "12-31": "09-30"}
+
+
+def quarters_13f(filings) -> tuple[dict[str, tuple[list[int], list[int]]], list[int]]:
+    """A list of 13Fs by the quarter each covers: {last day: (its reports, its corrections)}, each newest first.
+    And those that give no possible quarter: not the last day of one, or one that ends after the filing."""
     quarters: dict[str, tuple[list[int], list[int]]] = {}
+    unclear = []
     columns = (filings.data[c].to_pylist() for c in ("form", "reportDate", "filing_date"))
     for i, (form, quarter, filed) in enumerate(zip(*columns)):
-        if quarter and quarter <= str(filed):  # a quarter that ends after the filing is a slip in the filing
+        if (quarter or "")[5:] in QUARTER_BEFORE and quarter <= str(filed):
             quarters.setdefault(quarter, ([], []))[form.endswith("/A")].append(i)
-    return [(quarter, *quarters[quarter]) for quarter in sorted(quarters, reverse=True)]
+        else:
+            unclear.append(i)
+    return quarters, unclear
 
 
 def report_for_quarter(filings, quarter: str, reports: list[int], corrections: list[int]):
@@ -117,7 +129,7 @@ def report_for_quarter(filings, quarter: str, reports: list[int], corrections: l
     A correction marked RESTATEMENT is the whole portfolio again and replaces the report. One marked NEW HOLDINGS
     lists only what was left out before, so it is named and never shown as the portfolio.
     """
-    used, notes = None, []
+    used, notes, left_out = None, [], []
     for i in corrections:
         filing = filings[i]
         kind = filing.obj().amendment_type
@@ -128,6 +140,7 @@ def report_for_quarter(filings, quarter: str, reports: list[int], corrections: l
         what = ("lists further holdings that are NOT included here" if kind == "NEW HOLDINGS"
                 else "does not say whether it replaces the report or adds to it, and is NOT used here")
         notes.append(f"A correction filed {filing.filing_date} ({filing.accession_number}) {what}.")
+        left_out.append(filing.accession_number)
     if used is None and reports:
         used = filings[reports[0]]
         if len(reports) > 1:
@@ -135,45 +148,61 @@ def report_for_quarter(filings, quarter: str, reports: list[int], corrections: l
             notes.append(f"The newest of {len(reports)} reports filed for this quarter. Others: {others}.")
     if used is None:
         return None, None
-    about = {"quarter_ended": quarter, "form": used.form, "filed": str(used.filing_date),
-             "accession_number": used.accession_number}
-    return used, {**about, "notes": notes} if notes else about
+    return used, {"quarter_ended": quarter, "form": used.form, "filed": str(used.filing_date),
+                  "accession_number": used.accession_number, "corrections_left_out": left_out, "notes": notes}
 
 
 def latest_13f(company, whole_list, query: dict[str, Any], compare: bool):
     """A fund's 13F for the latest quarter, as a list of one. With `compare`, it is set against the quarter before."""
-    needed = 2 if compare else 1
-    filings = None if company._predecessor_chain else whole_list(**query, trigger_full_load=False)
-    quarters = quarters_13f(filings) if filings is not None else []
-    # A quarter's report comes before its corrections and after any report for an earlier quarter. So once the
-    # reports for these quarters are on the first page, nothing about them is further back.
-    if len(quarters) < needed or not all(reports for _, reports, _ in quarters[:needed]):
+    def before(quarter: str) -> str:
+        year, day = int(quarter[:4]), quarter[5:]
+        return f"{year - (day == '03-31')}-{QUARTER_BEFORE[day]}"
+
+    # Nothing about a quarter is filed before it ends. So the first page is enough when it goes back past the end of
+    # the earliest quarter in use. A week's margin: the list is in order of acceptance, not strictly of filing date.
+    filings, quarters, unclear = None, {}, []
+    if not company._predecessor_chain:
+        filings = whole_list(**query, trigger_full_load=False)
+        quarters, unclear = quarters_13f(filings) if filings else ({}, [])
+    enough = False
+    if quarters:
+        earliest = before(max(quarters)) if compare else max(quarters)
+        oldest = min(company.data.filings.data["filing_date"].to_pylist())
+        enough = str(oldest + timedelta(days=7)) <= earliest
+    if not enough:
         filings = whole_list(**query)
-        quarters = quarters_13f(filings) if filings is not None else []
-    found = []
-    for quarter in quarters:
-        filing, about = report_for_quarter(filings, *quarter)
-        if filing is not None:
-            found.append((filing, about))
-        elif not found:
-            raise ValueError(f"For the latest quarter, to {quarter[0]}, this fund has filed only corrections that are "
-                             "not a whole portfolio. Use edgar_search with form='13F-HR' to list them, and "
-                             "edgar_read with an accession_number to read one.")
-        if len(found) == needed:
-            break
-    if not found:
-        if filings:
-            raise ValueError("This fund's 13F filings do not say which quarter they cover. Use edgar_search with "
-                             "form='13F-HR' to list them, and edgar_read with an accession_number to read one.")
-        return filings
-    chosen_13f.get().extend(about for _, about in found)
-    latest = found[0][0]
+        if not filings:
+            return filings
+        quarters, unclear = quarters_13f(filings)
+    listing = ("Use edgar_search with form='13F-HR' to list this fund's filings, and edgar_read with an "
+               "accession_number to read one.")
+    if not quarters:
+        raise ValueError(f"This fund's 13F filings do not say which quarter they cover. {listing}")
+    quarter = max(quarters)
+    latest, about = report_for_quarter(filings, quarter, *quarters[quarter])
+    if latest is None:
+        raise ValueError(f"For its latest quarter, to {quarter}, this fund has filed only corrections that are not a "
+                         f"whole portfolio. {listing}")
+    for filing in [filings[i] for i in unclear]:
+        if str(filing.filing_date) > quarter:
+            about["notes"].append(f"The {filing.form} filed {filing.filing_date} ({filing.accession_number}) gives "
+                                  f"{filing.report_date or 'no date'} as its quarter, which cannot be right. It is NOT "
+                                  "used here and may be a later report: check it.")
+    chosen = [about]
     if compare:
+        quarter = before(quarter)
+        previous, about = report_for_quarter(filings, quarter, *quarters.get(quarter, ([], [])))
+        if previous is None:
+            raise ValueError(f"The change on the quarter cannot be given: this fund has filed no whole portfolio for "
+                             f"the quarter before, to {quarter}. Use analysis_type='fund_portfolio' for the latest "
+                             f"quarter. {listing}")
+        chosen.append(about)
         report = latest.obj()
         # EdgarTools looks for the quarter before among reports of the same form, so a correction got the wrong one.
-        report._previous_holding_report_cache = found[1][0].obj() if len(found) > 1 else None
+        report._previous_holding_report_cache = previous.obj()
         report._previous_holding_report_cached = True
         latest.obj = lambda: report
+    chosen_13f.get().extend(chosen)
     return [latest]
 
 
@@ -377,9 +406,10 @@ for _name in ("edgar_company", "edgar_trends", "edgar_compare"):
         "\n\nFigures here are standardised, may be derived and carry no filing reference. "
         "To quote a figure as reported, use edgar_reported_figures.")
 
-base.TOOLS["edgar_ownership"]["description"] += (
-    "\n\nFor a fund, report_used names the quarter and filing behind the answer. Give the quarter with any holding, "
-    "and pass on its notes: they say when a correction replaces the report or lists holdings not included.")
+for _name in ("edgar_ownership", "edgar_read", "edgar_filing"):
+    base.TOOLS[_name]["description"] += (
+        "\n\nFor a fund's latest 13F, report_used names the quarter and filing behind the answer. Give the quarter with "
+        "any holding, and pass on the notes and any caution: they say what was replaced or left out.")
 
 # EdgarTools writes instructions for the assistant but does not pass them on over stdio.
 upstream.InitializationOptions = functools.partial(
