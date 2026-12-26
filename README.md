@@ -50,7 +50,7 @@ Check the period as well: a 10-Q usually gives both the quarter and the year to 
 - **Companies that file nothing with the SEC**, which is most companies listed only outside the US. Use their own reports.
 - **Prices, analyst estimates and valuation ratios.** Filings do not contain them.
 - **The date of an insider trade in the summary list.** The list shows the date each form was filed, and the trade usually came up to two business days earlier. Ask Claude to open the form for the trade date.
-- **A fund manager's full portfolio.** A 13F shows US-listed long positions only and is filed up to 45 days after the quarter ends.
+- **A fund manager's full portfolio.** A 13F shows US-listed long positions only and is filed up to 45 days after the quarter ends. The answer names the quarter and filing it used. If the fund has filed a correction that only adds holdings, the answer says so and leaves them out.
 - **Tagged figures before 2009.** Older filings can be read as text.
 
 Foreign companies with a US listing file a 20-F or 40-F instead of a 10-K. Both can be requested, and the 20-F has been tested.

@@ -186,13 +186,17 @@ def test_only_what_is_used():
     EntityFiling.obj, EntityFiling.xbrl = lambda self: form4, lambda self: None  # the list is on test, not the filings
     asked = []
 
+    def quarter_before(day):
+        return max(end for year in (int(day[:4]) - 1, int(day[:4])) for end in
+                   (f"{year}-{last}" for last in ("03-31", "06-30", "09-30", "12-31")) if end < day)
+
     def page(first_day, count, forms):
         """One filing a day going back in time, numbered by the day. `forms` go in turn, by the day's last digit."""
         days = [(date.today() - timedelta(days=first_day + i)).isoformat() for i in range(count)]
         blank = dict.fromkeys(("act", "fileNumber", "items", "size", "isXBRL", "isInlineXBRL", "primaryDocument",
                                "primaryDocDescription"), [""] * count)
         return {"accessionNumber": [f"0000000001-26-{first_day + i:06}" for i in range(count)], "filingDate": days,
-                "reportDate": days, "acceptanceDateTime": [d + "T12:00:00.000Z" for d in days],
+                "reportDate": [quarter_before(d) for d in days], "acceptanceDateTime": [d + "T12:00:00.000Z" for d in days],
                 "form": [forms.get(i % 10, "8-K") for i in range(count)], **blank}
 
     def answer(url):
@@ -249,6 +253,166 @@ def test_only_what_is_used():
           and server.document_and_period(whole) == ("folder/whole.htm", "2025-12-31"))
 
 
+def test_latest_13f():
+    """A fund's portfolio is its latest quarter's, whatever was filed last, and the answer says what it rests on.
+    The first case is Berkshire Hathaway's list as it stood on 14th August 2025, with made-up holdings."""
+    import pandas as pd
+    from collections import defaultdict
+    from datetime import datetime
+    from edgar.entity import data, submissions
+    from edgar.entity.filings import EntityFiling
+    from edgar.thirteenf import ThirteenF
+    server.read_contact = lambda: "Offline Test test@example.com"
+    MARCH, JUNE = "2025-03-31", "2025-06-30"
+    #       number       form        quarter filed         kind of correction  shares held
+    march = ("25-005701", "13F-HR", MARCH, "2025-05-15", None, {"APPLE": 300, "VISA": 80})
+    june = ("25-008343", "13F-HR", JUNE, "2025-08-14", None, {"APPLE": 280, "VISA": 80, "NUCOR": 6})
+    added = ("25-008361", "13F-HR/A", MARCH, "2025-08-14", "NEW HOLDINGS", {"NUCOR": 1})
+    filed, asked = {}, []
+
+    def page(rows):
+        blank = dict.fromkeys(("act", "fileNumber", "items", "size", "isXBRL", "isInlineXBRL", "primaryDocument",
+                               "primaryDocDescription"), [""] * len(rows))
+        return {"accessionNumber": [f"0000950123-{r[0]}" for r in rows], "filingDate": [r[3] for r in rows],
+                "reportDate": [r[2] for r in rows], "acceptanceDateTime": [r[3] + "T20:00:00.000Z" for r in rows],
+                "form": [r[1] for r in rows], **blank}
+
+    def report(self):
+        """EdgarTools' own 13F, so its comparison is what runs, holding what the case gives it."""
+        _, form, quarter, _, kind, shares, *own = filed[self.accession_number]
+        quarter = own[0] if own else quarter
+        thirteenf = object.__new__(ThirteenF)
+        thirteenf.filing = thirteenf._actual_filing = self
+        thirteenf._previous_holding_report_cached = False
+        thirteenf.primary_form_information = SimpleNamespace(
+            report_period=datetime.fromisoformat(quarter or "1900-01-01"), signature=SimpleNamespace(name="", title=""),
+            summary_page=SimpleNamespace(total_value=1, total_holdings=len(shares), other_managers=[]),
+            cover_page=SimpleNamespace(is_amendment=kind is not None, amendment_number=None,
+                                       amendment_info=SimpleNamespace(amendment_type=kind or None),
+                                       filing_manager=SimpleNamespace(name="Fund")))
+        thirteenf.__dict__["holdings"] = pd.DataFrame(
+            [{"Issuer": n, "Cusip": n, "Ticker": n, "SharesPrnAmount": s, "Value": s} for n, s in shares.items()])
+        return thirteenf
+
+    def ask(name, rows, older=(), **arguments):
+        filed.clear(), asked.clear()
+        filed.update({f"0000950123-{r[0]}": r for r in [*rows, *older]})
+
+        def answer(url):
+            asked.append(url)
+            if "older" in url:
+                return page(older)
+            return defaultdict(lambda: None, cik="1", name="Fund", tickers=[], exchanges=[], addresses={
+                "mailing": defaultdict(str), "business": defaultdict(str)},
+                filings={"recent": page(rows), "files": [{"name": "older"}] if older else []})
+
+        submissions.download_json = data._IMPORT_CACHE["edgar.httprequests.download_json"] = answer
+        return json.loads(asyncio.run(server.call_with_contact(name, {"identifier": "1", **arguments})).to_json())
+
+    def portfolio(rows, older=()):
+        reply = ask("edgar_ownership", rows, older, analysis_type="fund_portfolio")
+        got = reply.get("data", {})
+        return ({h["company"]: h["shares"] for h in got.get("holdings", [])}, got.get("report_used", {}), reply)
+
+    def changes(rows, older=()):
+        got = ask("edgar_ownership", rows, older, analysis_type="portfolio_diff")["data"]
+        return got, {c["ticker"]: c["status"] for c in got["changes"]}
+
+    real, EntityFiling.obj = EntityFiling.obj, report
+    try:
+        berkshire = [added, june, march]
+        held, used, reply = portfolio(berkshire)
+        check("13F: a late correction to an earlier quarter does not displace the latest quarter",
+              held == june[5] and used["quarter_ended"] == JUNE and used["accession_number"].endswith(june[0])
+              and reply["data"]["accession_number"].endswith(june[0]) and not used["notes"], str(used["notes"]))
+        got, status = changes(berkshire)
+        check("13F: the change is June against March, and the extra March holdings are named",
+              (got["current_period"], got["previous_period"]) == (JUNE, MARCH)
+              and status == {"APPLE": "DECREASED", "VISA": "UNCHANGED", "NUCOR": "NEW"}
+              and added[0] in got["compared_with"]["notes"][0] and "NOT included" in got["compared_with"]["notes"][0]
+              and "NEW may have been held before" in got["caution"] and list(got)[0] == "report_used")
+
+        whole = ("25-009001", "13F-HR/A", JUNE, "2025-09-01", "RESTATEMENT", {"APPLE": 290, "VISA": 80})
+        held, used, _ = portfolio([whole, june, march])
+        got, status = changes([whole, june, march])
+        check("13F: a full correction replaces the report, in the comparison too",
+              held == whole[5] and used["form"] == "13F-HR/A" and "replaces" in used["notes"][0]
+              and got["previous_period"] == MARCH and status == {"APPLE": "DECREASED", "VISA": "UNCHANGED"}, str(status))
+
+        more = ("25-009002", "13F-HR/A", JUNE, "2025-09-02", "NEW HOLDINGS", {"SECRET": 5})
+        held, used, _ = portfolio([more, whole, june, march])
+        check("13F: extra holdings are named, not shown as the portfolio",
+              held == whole[5] and more[0] in used["notes"][0] and len(used["notes"]) == 2)
+        unknown = (more[0], "13F-HR/A", JUNE, more[3], "", more[5])
+        held, used, _ = portfolio([unknown, june])
+        check("13F: a correction of no stated kind is named and not used",
+              held == june[5] and "does not say" in used["notes"][0])
+        _, _, reply = portfolio([more, march])
+        check("13F: only extra holdings for the latest quarter: no portfolio is given",
+              not reply["success"] and JUNE in reply["error"], reply["error"][:60])
+        for wrong in ("2052-06-30", "2025-02-09", ""):
+            shown = f"'{wrong}'"
+            slip = ("25-009003", "13F-HR", wrong, "2025-09-03", None, {"WRONG": 1})
+            held, used, _ = portfolio([slip, june])
+            check(f"13F: a filing with {shown} for its quarter, inside too, is named and not used",
+                  held == june[5] and slip[0] in used["notes"][0] and "check it" in used["notes"][0])
+            # The list is wrong and the filing itself is right: a later quarter, then corrections to March.
+            held, used, _ = portfolio([(*slip[:3], "2025-10-03", None, {"RIGHT": 1}, "2025-09-30"), june])
+            right = held == {"RIGHT": 1} and used["quarter_ended"] == "2025-09-30"
+            for day in ("2025-05-30", "2025-08-20"):  # before the latest quarter ended, and after
+                full = ("25-006001", "13F-HR/A", wrong, day, "RESTATEMENT", {"APPLE": 250, "VISA": 80, "NUCOR": 6})
+                extra = (*full[:4], "NEW HOLDINGS", {"NUCOR": 6})
+                order = (lambda c: [june, c, march]) if day < JUNE else (lambda c: [c, june, march])
+                got, status = changes(order((*full, MARCH)))
+                right &= (status == {"APPLE": "INCREASED", "VISA": "UNCHANGED", "NUCOR": "UNCHANGED"}
+                          and got["compared_with"]["form"] == "13F-HR/A" and "caution" not in got)
+                got, _ = changes(order((*extra, MARCH)))
+                right &= full[0] in got["compared_with"]["notes"][0] and "caution" in got
+                for lost in (full, extra):  # the filing does not say either
+                    got, _ = changes(order((*lost, "")))
+                    right &= full[0] in got["report_used"]["notes"][0] and "could alter any change" in got["caution"]
+            check(f"13F: with {shown} in the list, the filing's own quarter is used, or the doubt is stated", right)
+        held, used, _ = portfolio([june, (*full[:3], "2025-05-30", *full[4:], ""), march])
+        check("13F: an unclear filing from before the quarter ended does not qualify its holdings",
+              held == june[5] and not used["notes"])
+
+        december = ("25-001701", "13F-HR", "2024-12-31", "2025-02-14", None, {"APPLE": 240})
+        said = []
+        for missing in ([june, december], [june, added, december], [june]):
+            reply = ask("edgar_ownership", missing, analysis_type="portfolio_diff")
+            said.append(not reply["success"] and MARCH in reply["error"])
+        check("13F: no whole report for the quarter before: no comparison is given", all(said), reply["error"][:75])
+        got, _ = changes([june, march, december])
+        check("13F: a comparison with both corrections absent carries no caution", "caution" not in got)
+
+        old = ("25-000001", "8-K", "", "2025-06-01", None, {})
+        held, _, _ = portfolio([added], [june, march])
+        check("13F: the report is looked for further back when the first page has only a correction",
+              held == june[5] and any("older" in url for url in asked))
+        held, _, _ = portfolio([june, old], [march])
+        first = held == june[5] and not any("older" in url for url in asked)
+        got, _ = changes([june, old], [march])
+        check("13F: a first page that goes back past the quarter is enough, and the comparison reads on",
+              first and got["previous_period"] == MARCH and any("older" in url for url in asked))
+        # Berkshire filed its report for 1998 a day after the one for 1999. Here the two are on different pages.
+        late = ("00-000118", "13F-HR", "1998-12-31", "2000-02-15", None, {"LATE": 1})
+        right = ("00-000102", "13F-HR", "1999-12-31", "2000-02-14", None, {"RIGHT": 1})
+        used = [portfolio([late], [right])[1], *(ask(name, [late], [right], form="13F-HR")["data"]["report_used"]
+                                                for name in ("edgar_read", "edgar_filing"))]
+        check("13F: a late report for an old quarter does not hide the latest one on the next page",
+              all(u["accession_number"].endswith(right[0]) for u in used))
+        held, used, _ = portfolio([june], [whole])
+        check("13F: a full correction on the next page is still found", held == whole[5] and used["form"] == "13F-HR/A")
+
+        reply = ask("edgar_read", berkshire, form="13F-HR", sections=["holdings"])
+        listed = ask("edgar_filing", berkshire, form="13F-HR")
+        check("13F: edgar_read and edgar_filing open the same report",
+              "NUCOR | 6 shares" in json.dumps(reply) and reply["data"]["report_used"]["quarter_ended"] == JUNE
+              and listed["data"]["report_used"]["accession_number"].endswith(june[0]))
+    finally:
+        EntityFiling.obj = real
+
+
 if __name__ == "__main__":
     test_contact_gate()
     test_folder("nvda-10k-2026", ["Revenues", "OperatingIncomeLoss", "NetIncomeLoss", "inventories"], 30)
@@ -256,6 +420,7 @@ if __name__ == "__main__":
     test_folder("aapl-10q-2025q2", ["RevenueFromContract", "NetIncomeLoss", "operating income"], 20, "aapl-20250329.htm")
     test_full_tools()
     test_ownership()
+    test_latest_13f()
     test_only_what_is_used()
     check("nothing tried to reach the internet", not outside, str(outside[:3]))
     print(f"\n{passed} checks passed")
