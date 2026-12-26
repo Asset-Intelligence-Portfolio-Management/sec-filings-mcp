@@ -174,6 +174,81 @@ def test_ownership():
     print("      top line:", rows[0], "| filed values sum", f"{sum(values):,}", "| read", f"{int(table['Value'].sum()):,}")
 
 
+def test_only_what_is_used():
+    """A company's filing list comes in pages, newest first. The tools read past the first only when they need to,
+    and every answer is the one the whole list gives."""
+    from collections import defaultdict
+    from datetime import date, timedelta
+    from edgar.entity import data, submissions
+    from edgar.entity.filings import EntityFiling
+    from edgar.ownership import Form4, Ownership
+    form4 = Form4(**Ownership.parse_xml((S / "form4-snow" / "form4.snow.xml").read_text(encoding="utf-8")))
+    EntityFiling.obj, EntityFiling.xbrl = lambda self: form4, lambda self: None  # the list is on test, not the filings
+    asked = []
+
+    def page(first_day, count, forms):
+        """One filing a day going back in time, numbered by the day. `forms` go in turn, by the day's last digit."""
+        days = [(date.today() - timedelta(days=first_day + i)).isoformat() for i in range(count)]
+        blank = dict.fromkeys(("act", "fileNumber", "items", "size", "isXBRL", "isInlineXBRL", "primaryDocument",
+                               "primaryDocDescription"), [""] * count)
+        return {"accessionNumber": [f"0000000001-26-{first_day + i:06}" for i in range(count)], "filingDate": days,
+                "reportDate": days, "acceptanceDateTime": [d + "T12:00:00.000Z" for d in days],
+                "form": [forms.get(i % 10, "8-K") for i in range(count)], **blank}
+
+    def answer(url):
+        asked.append(url)
+        if "older" in url:
+            return page(100, 300, {9: "10-K", 4: "4", 2: "10-Q", 5: "13F-HR", 7: "DEF 14A"})
+        recent = page(0, 100, {9: "10-K", 4: "4"})
+        return defaultdict(lambda: None, cik="1", name="Long List Inc", tickers=["LONG"], exchanges=["NYSE"], addresses={
+            "mailing": defaultdict(str), "business": defaultdict(str)}, filings={"recent": recent, "files": [{"name": "older"}]})
+
+    submissions.download_json = data._IMPORT_CACHE["edgar.httprequests.download_json"] = answer
+    server.read_contact = lambda: "Offline Test test@example.com"
+    rows_shown = server.rows_shown
+
+    def reads_on(name, shows="", identifier="1", **arguments):
+        """Whether the call reads the older page, having checked its answer against the whole list's."""
+        answers = []
+        for rule in (lambda query: None, rows_shown):
+            server.rows_shown, asked[:] = rule, []
+            answers.append(asyncio.run(server.call_with_contact(name, {"identifier": identifier, **arguments})).to_json())
+        if answers[0] != answers[1] or shows not in answers[1]:
+            raise SystemExit(f"FAIL  {name} {arguments} differs from the whole list, or lacks {shows}: {answers[1][:300]}")
+        return any("older" in url for url in asked)
+
+    enough = [reads_on("edgar_reported_figures", "26-000009", search=["x"]),
+              reads_on("edgar_read", "26-000009", form="10-K"),
+              reads_on("edgar_filing", "26-000009", form="10-K"),
+              reads_on("edgar_notes", form="10-K"),
+              reads_on("edgar_search", "26-000019", search_type="filings"),
+              reads_on("edgar_search", "26-000099", search_type="filings", form="10-K", limit=10),
+              reads_on("edgar_ownership", "26-000054", analysis_type="insiders", days=60, limit=50),
+              reads_on("edgar_ownership", "26-000014", analysis_type="insiders", days=300, limit=2),
+              reads_on("edgar_company", "26-000009", include=["filings"])]
+    check("filing list: the first page is enough when it holds all the tool shows", not any(enough), f"{len(enough)} calls")
+    needed = [reads_on("edgar_reported_figures", "26-000102", search=["x"], form="10-Q"),
+              reads_on("edgar_read", "26-000102", form="10-Q"),
+              reads_on("edgar_filing", "26-000102", form="10-Q"),
+              reads_on("edgar_notes", form="10-Q"),
+              reads_on("edgar_search", "26-000102", search_type="filings", form="10-Q"),
+              reads_on("edgar_search", "26-000109", search_type="filings", form="10-K", limit=11),
+              reads_on("edgar_ownership", "26-000144", analysis_type="insiders", days=150, limit=50),
+              reads_on("edgar_ownership", "26-000105", analysis_type="fund_portfolio"),
+              reads_on("edgar_ownership", analysis_type="portfolio_diff"),
+              reads_on("edgar_company", '"insider_filing_count": 40', include=["ownership"]),
+              reads_on("edgar_proxy", filing_index=1),
+              reads_on("edgar_search", identifier="2115436", search_type="filings")]  # ExxonMobil, which succeeded another
+    check("filing list: a filing further back is still found", all(needed), f"{len(needed)} calls")
+
+    index_page = SimpleNamespace(primary_html_document=SimpleNamespace(document="report.htm"), period_of_report="2025-12-27")
+    light = SimpleNamespace(_sgml=None, base_dir="folder", homepage=index_page)
+    whole = SimpleNamespace(_sgml="read", filing_url="folder/whole.htm", period_of_report="2025-12-31")
+    check("link and period: from the index page when the submission was not downloaded",
+          server.document_and_period(light) == ("folder/report.htm", "2025-12-27")
+          and server.document_and_period(whole) == ("folder/whole.htm", "2025-12-31"))
+
+
 if __name__ == "__main__":
     test_contact_gate()
     test_folder("nvda-10k-2026", ["Revenues", "OperatingIncomeLoss", "NetIncomeLoss", "inventories"], 30)
@@ -181,5 +256,6 @@ if __name__ == "__main__":
     test_folder("aapl-10q-2025q2", ["RevenueFromContract", "NetIncomeLoss", "operating income"], 20, "aapl-20250329.htm")
     test_full_tools()
     test_ownership()
+    test_only_what_is_used()
     check("nothing tried to reach the internet", not outside, str(outside[:3]))
     print(f"\n{passed} checks passed")

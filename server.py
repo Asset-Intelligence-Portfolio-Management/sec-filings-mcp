@@ -1,6 +1,6 @@
 """SEC filings for Claude Code, and any other assistant that uses MCP.
 
-Runs the MCP server that ships inside EdgarTools (13 read-only tools) and adds three things:
+Runs the MCP server that ships inside EdgarTools (13 read-only tools) and adds four things:
 
 1. The SEC contact is read from contact.txt beside this file on every call. While it is
    missing, every tool says so at once and nothing is sent to the SEC. EdgarTools' own
@@ -10,6 +10,7 @@ Runs the MCP server that ships inside EdgarTools (13 read-only tools) and adds t
 3. edgar_reported_figures: figures exactly as tagged in one filing, each with its filing,
    filing date, place in the filing, XBRL tag, period and a link to the figure.
    EdgarTools' own financial tables and trends carry none of that.
+4. A company's filing list is read only as far as the tool needs.
 """
 from __future__ import annotations
 
@@ -17,6 +18,8 @@ import functools
 import os
 import re
 import sys
+from contextvars import ContextVar
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Optional
 
@@ -62,6 +65,7 @@ def read_contact() -> Optional[str]:
 
 
 _call_tool = base.call_tool_handler
+running: ContextVar[tuple[str, dict[str, Any]]] = ContextVar("running")
 
 
 async def call_with_contact(name: str, arguments: dict[str, Any]) -> base.ToolResponse:
@@ -71,7 +75,54 @@ async def call_with_contact(name: str, arguments: dict[str, Any]) -> base.ToolRe
     if os.environ.get("EDGAR_IDENTITY") != contact:
         from edgar import set_identity
         set_identity(contact)
+    running.set((name, arguments))
     return await _call_tool(name, arguments)
+
+
+def rows_shown(query: dict[str, Any]) -> Optional[int]:
+    """How many of a company's newest filings the running tool goes on to use. None when it needs the whole list."""
+    name, arguments = running.get(("", {}))
+    if name in ("edgar_reported_figures", "edgar_read", "edgar_filing", "edgar_notes"):
+        return 1
+    if name == "edgar_ownership" and "filing_date" not in query:
+        return 1  # the latest 13F
+    if name in ("edgar_ownership", "edgar_search"):
+        return arguments.get("limit") or 20
+    if name == "edgar_company" and not query:
+        return 10  # its Form 4 query, by contrast, counts every one
+    return None
+
+
+_resolve_company = base.resolve_company
+
+
+def resolve_company(identifier: str):
+    """The company, reading no more of its filing list than the running tool shows.
+
+    The SEC gives the list newest first, in pages of a year or 1,000 filings, and EdgarTools reads every page
+    before a tool takes its first few rows. That is one or two requests for most companies and 73 for JPMorgan.
+    When the first page does not hold all the tool will show, the whole list is read as before.
+    """
+    from edgar.dates import extract_dates
+    company = _resolve_company(identifier)
+    whole_list = company.get_filings
+
+    def get_filings(**query):
+        rows = rows_shown(query)
+        # A company that succeeded another has two lists, merged by date, so its first page is not simply the top.
+        if isinstance(rows, int) and rows > 0 and "trigger_full_load" not in query and not company._predecessor_chain:
+            page = whole_list(**query, trigger_full_load=False)
+            if page is not None and len(page) >= rows:
+                return page
+            if page is not None and "filing_date" in query:
+                oldest = min(company.data.filings.data["filing_date"].to_pylist(), default=None)
+                # A week's margin: the list is in order of acceptance, not strictly of filing date.
+                if oldest and extract_dates(query["filing_date"])[0].date() > oldest + timedelta(days=7):
+                    return page  # everything since that date is on it
+        return whole_list(**query)
+
+    company.get_filings = get_filings
+    return company
 
 
 def find_place(xbrl, fact: dict[str, Any]) -> Optional[str]:
@@ -137,6 +188,19 @@ def select_figures(xbrl, search: list[str], segments: bool = False, period_end: 
     return [r[3] for r in rows]
 
 
+def document_and_period(filing) -> tuple[str, Optional[str]]:
+    """The link to a filing's main document, and the period it covers.
+
+    EdgarTools takes both from the whole submission. It reads a large filing's figures without that, to save
+    downloading it (28 MB for some), and then the filing's index page is already here and gives the same two.
+    """
+    if filing._sgml is None:
+        page = filing.homepage
+        if page.primary_html_document and page.period_of_report:
+            return f"{filing.base_dir}/{page.primary_html_document.document}", page.period_of_report
+    return filing.filing_url, filing.period_of_report
+
+
 def find_filing(identifier: Optional[str], form: str, accession_number: Optional[str]):
     if accession_number:
         from edgar import find
@@ -194,7 +258,8 @@ async def edgar_reported_figures(search: list[str], identifier: Optional[str] = 
         return base.error(
             f"The {filing.form} filed {filing.filing_date} ({filing.accession_number}) has no tagged figures.",
             suggestions=["Read the statements as text with edgar_read"], error_code="NO_XBRL_DATA")
-    rows = select_figures(xbrl, search, segments, period_end, filing.filing_url)
+    document, period = document_and_period(filing)
+    rows = select_figures(xbrl, search, segments, period_end, document)
     if not rows:
         return base.error(
             f"Nothing in the {filing.form} filed {filing.filing_date} ({filing.accession_number}) matches {search}.",
@@ -207,8 +272,8 @@ async def edgar_reported_figures(search: list[str], identifier: Optional[str] = 
         "company": filing.company,
         "cik": str(filing.cik),
         "filing": {"form": filing.form, "accession_number": filing.accession_number,
-                   "filed": str(filing.filing_date), "period_of_report": str(filing.period_of_report),
-                   "document": filing.filing_url},
+                   "filed": str(filing.filing_date), "period_of_report": str(period),
+                   "document": document},
         "matched": len(rows),
         "returned": len(figures),
         "figures": figures,
@@ -216,6 +281,7 @@ async def edgar_reported_figures(search: list[str], identifier: Optional[str] = 
 
 
 base.call_tool_handler = call_with_contact
+base.resolve_company = resolve_company  # before the tools are imported, because they keep their own reference
 upstream.setup_edgar_identity = lambda: None  # its log message points to a setting this server ignores
 
 upstream._import_tools()
