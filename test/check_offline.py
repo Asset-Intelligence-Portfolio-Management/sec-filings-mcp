@@ -279,12 +279,13 @@ def test_latest_13f():
 
     def report(self):
         """EdgarTools' own 13F, so its comparison is what runs, holding what the case gives it."""
-        _, form, quarter, _, kind, shares = filed[self.accession_number]
+        _, form, quarter, _, kind, shares, *own = filed[self.accession_number]
+        quarter = own[0] if own else quarter
         thirteenf = object.__new__(ThirteenF)
         thirteenf.filing = thirteenf._actual_filing = self
         thirteenf._previous_holding_report_cached = False
         thirteenf.primary_form_information = SimpleNamespace(
-            report_period=datetime.fromisoformat(quarter), signature=SimpleNamespace(name="", title=""),
+            report_period=datetime.fromisoformat(quarter or "1900-01-01"), signature=SimpleNamespace(name="", title=""),
             summary_page=SimpleNamespace(total_value=1, total_holdings=len(shares), other_managers=[]),
             cover_page=SimpleNamespace(is_amendment=kind is not None, amendment_number=None,
                                        amendment_info=SimpleNamespace(amendment_type=kind or None),
@@ -350,10 +351,30 @@ def test_latest_13f():
         check("13F: only extra holdings for the latest quarter: no portfolio is given",
               not reply["success"] and JUNE in reply["error"], reply["error"][:60])
         for wrong in ("2052-06-30", "2025-02-09", ""):
+            shown = f"'{wrong}'"
             slip = ("25-009003", "13F-HR", wrong, "2025-09-03", None, {"WRONG": 1})
             held, used, _ = portfolio([slip, june])
-            check(f"13F: a filing that gives {wrong or 'no date'} as its quarter is named and not used",
+            check(f"13F: a filing with {shown} for its quarter, inside too, is named and not used",
                   held == june[5] and slip[0] in used["notes"][0] and "check it" in used["notes"][0])
+            # The list is wrong and the filing itself is right: a later quarter, then corrections to March.
+            held, used, _ = portfolio([(*slip[:3], "2025-10-03", None, {"RIGHT": 1}, "2025-09-30"), june])
+            right = held == {"RIGHT": 1} and used["quarter_ended"] == "2025-09-30"
+            for day in ("2025-05-30", "2025-08-20"):  # before the latest quarter ended, and after
+                full = ("25-006001", "13F-HR/A", wrong, day, "RESTATEMENT", {"APPLE": 250, "VISA": 80, "NUCOR": 6})
+                extra = (*full[:4], "NEW HOLDINGS", {"NUCOR": 6})
+                order = (lambda c: [june, c, march]) if day < JUNE else (lambda c: [c, june, march])
+                got, status = changes(order((*full, MARCH)))
+                right &= (status == {"APPLE": "INCREASED", "VISA": "UNCHANGED", "NUCOR": "UNCHANGED"}
+                          and got["compared_with"]["form"] == "13F-HR/A" and "caution" not in got)
+                got, _ = changes(order((*extra, MARCH)))
+                right &= full[0] in got["compared_with"]["notes"][0] and "caution" in got
+                for lost in (full, extra):  # the filing does not say either
+                    got, _ = changes(order((*lost, "")))
+                    right &= full[0] in got["report_used"]["notes"][0] and "could alter any change" in got["caution"]
+            check(f"13F: with {shown} in the list, the filing's own quarter is used, or the doubt is stated", right)
+        held, used, _ = portfolio([june, (*full[:3], "2025-05-30", *full[4:], ""), march])
+        check("13F: an unclear filing from before the quarter ended does not qualify its holdings",
+              held == june[5] and not used["notes"])
 
         december = ("25-001701", "13F-HR", "2024-12-31", "2025-02-14", None, {"APPLE": 240})
         said = []

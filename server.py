@@ -84,10 +84,10 @@ async def call_with_contact(name: str, arguments: dict[str, Any]) -> base.ToolRe
     reply = await _call_tool(name, arguments)
     if chosen and reply.success and isinstance(reply.data, dict):
         account = dict(zip(("report_used", "compared_with"), chosen))
-        if len(chosen) > 1 and any(about["corrections_left_out"] for about in chosen):
-            account["caution"] = ("The changes are between the two reports named here. Holdings the fund disclosed "
-                                  "separately are left out, so a position shown as NEW may have been held before, and "
-                                  "one shown as CLOSED may still be held.")
+        if len(chosen) > 1 and any(about["filings_left_out"] for about in chosen):
+            account["caution"] = ("The changes are between the two reports named here. What the fund filed separately is "
+                                  "left out, as the notes say, and could alter any change. A position shown as NEW may "
+                                  "have been held before, and one shown as CLOSED may still be held.")
         reply.data = {**account, **reply.data}  # first, so that a long list does not hide it
         reply.next_steps = [step.replace("full current holdings", "the latest quarter's largest holdings")
                             for step in reply.next_steps]
@@ -109,14 +109,19 @@ def rows_shown(query: dict[str, Any]) -> Optional[int]:
 QUARTER_BEFORE = {"03-31": "12-31", "06-30": "03-31", "09-30": "06-30", "12-31": "09-30"}
 
 
+def is_quarter(day: Optional[str], filed) -> bool:
+    """Whether a 13F filed on `filed` can cover the quarter to `day`: the last day of one that had ended by then."""
+    return (day or "")[5:] in QUARTER_BEFORE and day <= str(filed)
+
+
 def quarters_13f(filings) -> tuple[dict[str, tuple[list[int], list[int]]], list[int]]:
     """A list of 13Fs by the quarter each covers: {last day: (its reports, its corrections)}, each newest first.
-    And those that give no possible quarter: not the last day of one, or one that ends after the filing."""
+    And those for which the list gives no quarter, or one that cannot be right."""
     quarters: dict[str, tuple[list[int], list[int]]] = {}
     unclear = []
     columns = (filings.data[c].to_pylist() for c in ("form", "reportDate", "filing_date"))
     for i, (form, quarter, filed) in enumerate(zip(*columns)):
-        if (quarter or "")[5:] in QUARTER_BEFORE and quarter <= str(filed):
+        if is_quarter(quarter, filed):
             quarters.setdefault(quarter, ([], []))[form.endswith("/A")].append(i)
         else:
             unclear.append(i)
@@ -149,7 +154,7 @@ def report_for_quarter(filings, quarter: str, reports: list[int], corrections: l
     if used is None:
         return None, None
     return used, {"quarter_ended": quarter, "form": used.form, "filed": str(used.filing_date),
-                  "accession_number": used.accession_number, "corrections_left_out": left_out, "notes": notes}
+                  "accession_number": used.accession_number, "filings_left_out": left_out, "notes": notes}
 
 
 def latest_13f(company, whole_list, query: dict[str, Any], compare: bool):
@@ -178,16 +183,30 @@ def latest_13f(company, whole_list, query: dict[str, Any], compare: bool):
                "accession_number to read one.")
     if not quarters:
         raise ValueError(f"This fund's 13F filings do not say which quarter they cover. {listing}")
+    # Where the list's quarter cannot be right, the filing's own may be. One filed before the earliest quarter in use
+    # had ended has no bearing on it.
+    since = before(max(quarters)) if compare else max(quarters)
+    unknown = []
+    for i in unclear:
+        filing = filings[i]
+        if str(filing.filing_date) > since:
+            quarter = filing.obj().report_period
+            if is_quarter(quarter, filing.filing_date):
+                same = quarters.setdefault(quarter, ([], []))[filing.form.endswith("/A")]
+                same.append(i)
+                same.sort()  # newest first, as in the list
+            else:
+                unknown.append(filing)
     quarter = max(quarters)
     latest, about = report_for_quarter(filings, quarter, *quarters[quarter])
     if latest is None:
         raise ValueError(f"For its latest quarter, to {quarter}, this fund has filed only corrections that are not a "
                          f"whole portfolio. {listing}")
-    for filing in [filings[i] for i in unclear]:
-        if str(filing.filing_date) > quarter:
-            about["notes"].append(f"The {filing.form} filed {filing.filing_date} ({filing.accession_number}) gives "
-                                  f"{filing.report_date or 'no date'} as its quarter, which cannot be right. It is NOT "
-                                  "used here and may be a later report: check it.")
+    for filing in unknown:
+        about["notes"].append(f"The {filing.form} filed {filing.filing_date} ({filing.accession_number}) does not give a "
+                              "quarter that can be right. It is NOT used here, and may be a later report or a "
+                              "correction: check it.")
+        about["filings_left_out"].append(filing.accession_number)
     chosen = [about]
     if compare:
         quarter = before(quarter)
